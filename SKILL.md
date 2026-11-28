@@ -118,10 +118,12 @@ ffmpeg -hide_banner -loglevel error -ss <DurationMinus2> -i "<OutputFile>" -vfra
 
 ### 2. Action Frame Selection & Anti-Spoiler Rules
 * **Live combat / active aggression only:** Pick an active clash, siege firing, or in-base raid (villagers fleeing, TC dives, forward pressure).
+* **Contested turning points only (no already-won mop-up):** Choose moments when the game is still genuinely in the balance (scores close, both opponents still active) and the pictured play meaningfully swings or decides the match. **Never pick** late 2v1/3v2 cleanup frames or inconsequential plays after an opponent is already knocked out and the win is locked in.
 * **Never pick:** Idle home farms, empty broken walls with no active troops, post-fight aftermath/corpses, or passive wall stand-offs.
 * **No outcome leaks:** Never show `"Player X resigned"` chat, crossed-out names, or score disparities.
 
 ### 3. Hook Uniqueness, Accuracy & AoE2 Terminology
+* **Player's POV (never the opponent's perspective):** Always frame thumbnail hooks from the recording player's (`Oblivic`'s) perspective—what *I* survived, defended, pulled off, or crushed (e.g., `"HE TRIED TO" / "TOWER RUSH ME!"`, `"SURVIVING HIS" / "CASTLE DROP!"`) rather than narrating how an opponent's play went wrong for them (never `"TOWER RUSH" / "BACKFIRED!"` or `"HE WENT TOO" / "ALL IN!"`).
 * **Hook memory (`previous_hooks.txt`):** Read `$env:USERPROFILE\Videos\yt-uploader\previous_hooks.txt` before choosing a hook, never duplicate a past phrase, and append each finalized hook.
 * **1:1 Visual Substantiation (Zero Hallucination):** Any unit or event named in the hook (`SIEGE ELEPHANTS`, `MANGUDAI`, `STEPPE LANCERS`, `CASTLE DENIED!`, `WHY IS THERE A HOLE?!`, `WALL BREACHED!`) **must be visibly verified at 1:1 zoom** on the frame—never guess from civ traits or end-game stats.
 * **Precise AoE2 naming:**

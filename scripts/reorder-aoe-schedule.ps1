@@ -57,7 +57,7 @@ function ConvertFrom-JsonArray([string]$json) {
 $items = @()
 if (Test-Path $PriorityFile) {
     $raw = Get-Content -Raw $PriorityFile -Encoding UTF8
-    $items = ConvertFrom-JsonArray $raw
+    $items = @(ConvertFrom-JsonArray $raw)
 }
 
 # --- Action: Register Video ---
@@ -242,7 +242,7 @@ if (-not $StartDate) {
     $hasRecentPublic = $false
     try {
         $chJson = & yutu channel list --for mine --parts contentDetails --output json | Out-String
-        $ch = ConvertFrom-JsonArray $chJson
+        $ch = @(ConvertFrom-JsonArray $chJson)
         if ($ch.Count -gt 0) {
             $uploadsId = $ch[0].contentDetails.relatedPlaylists.uploads
             if ($uploadsId) {
