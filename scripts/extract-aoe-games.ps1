@@ -9,7 +9,7 @@
 #>
 param(
     [Parameter(Mandatory=$false)]
-    [string]$Action = "help", # Action: 'date-folder', 'sample-frames', 'cut-game', 'batch-cut', 'thumbnail', 'mark-done'
+    [string]$Action = "help", # Action: 'date-folder', 'target-dir', 'next-game-num', 'sample-frames', 'cut-game', 'batch-cut', 'thumbnail', 'mark-done'
     
     [Parameter(Mandatory=$false)]
     [string]$VideoPath,
@@ -27,7 +27,7 @@ param(
     [string]$BatchConfig, # Path to JSON file defining games list
     
     [Parameter(Mandatory=$false)]
-    [int]$IntervalSeconds = 15,
+    [int]$IntervalSeconds = 120,
     
     [Parameter(Mandatory=$false)]
     [string]$OutputDir,
@@ -48,16 +48,23 @@ param(
 function Get-AoEDateFolder([string]$filePath) {
     $filename = [System.IO.Path]::GetFileName($filePath)
     if ($filename -match '^(\d{4})-(\d{2})-(\d{2})') {
-        $year = $Matches[1]
+        $year = [int]$Matches[1]
         $month = [int]$Matches[2]
         $day = [int]$Matches[3]
         $dateObj = Get-Date -Year $year -Month $month -Day $day
         $monthName = $dateObj.ToString("MMM", [System.Globalization.CultureInfo]::InvariantCulture)
-        $shortYear = $year.Substring(2, 2)
-        $folderName = "{0:D2}{1}{2}" -f $day, $monthName, $shortYear
-        return $folderName
+        $shortYear = $year.ToString("0000").Substring(2, 2)
+        return ("{0:D2}{1}{2}" -f $day, $monthName, $shortYear)
     }
-    return (Get-Date -Format "ddMMMyy")
+
+    if ($filePath -and (Test-Path $filePath)) {
+        $mtime = (Get-Item $filePath).LastWriteTime
+        Write-Warning "Filename '$filename' does not start with YYYY-MM-DD; falling back to file LastWriteTime ($($mtime.ToString('yyyy-MM-dd')))."
+        return $mtime.ToString("ddMMMyy", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    Write-Warning "Filename '$filename' does not start with YYYY-MM-DD and file not found; falling back to today's date."
+    return (Get-Date).ToString("ddMMMyy", [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
 function Get-AoETargetDir([string]$filePath) {
@@ -66,19 +73,45 @@ function Get-AoETargetDir([string]$filePath) {
     return (Join-Path $base $dateFolder)
 }
 
+function Get-NextGameNumber([string]$targetDir) {
+    if (-not (Test-Path $targetDir)) {
+        return 1
+    }
+    $maxNum = 0
+    Get-ChildItem -Path $targetDir -File -Filter "Game *.mp4" | ForEach-Object {
+        if ($_.BaseName -match '^Game\s+(\d+)\b') {
+            $n = [int]$Matches[1]
+            if ($n -gt $maxNum) { $maxNum = $n }
+        }
+    }
+    return ($maxNum + 1)
+}
+
 function Sample-Frames([string]$video, [string]$outDir, [int]$interval) {
+    if (-not (Test-Path $video)) {
+        Write-Error "Video not found: $video"
+        exit 1
+    }
     if (-not (Test-Path $outDir)) {
         New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     }
     Write-Host "Sampling frames every $interval seconds from $video to $outDir..."
     $durationStr = ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$video"
+    if ($LASTEXITCODE -ne 0 -or -not ($durationStr -match '^\d+(\.\d+)?$')) {
+        Write-Error "ffprobe failed to read duration for $video (exit code $LASTEXITCODE)"
+        exit 1
+    }
     $duration = [double]$durationStr
     for ($s = 0; $s -le $duration; $s += $interval) {
         $idx = [int][math]::Floor($s / $interval) + 1
         $filename = "thumb_" + $idx.ToString("D4") + ".jpg"
         $outFile = Join-Path $outDir $filename
-        $ts = [timespan]::FromSeconds($s).ToString("hh\:mm\:ss")
-        & ffmpeg -hide_banner -loglevel error -ss $ts -i $video -vframes 1 -q:v 3 -vf "scale=1280:-1" -y $outFile
+        $tsSpan = [timespan]::FromSeconds($s)
+        $ts = "{0:D2}:{1:D2}:{2:D2}" -f [int][math]::Floor($tsSpan.TotalHours), $tsSpan.Minutes, $tsSpan.Seconds
+        & ffmpeg -hide_banner -loglevel error -ss $ts -i "$video" -vframes 1 -update 1 -q:v 3 -vf "scale=1280:-1" -y "$outFile"
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "ffmpeg failed at $ts (exit code $LASTEXITCODE)"
+        }
     }
     Write-Host "Frame sampling complete."
 }
@@ -89,7 +122,7 @@ function Cut-Segment([string]$video, [string]$start, [string]$end, [string]$outp
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
     Write-Host "Cutting clip: $video [$start -> $end] to $outputFile"
-    ffmpeg -hide_banner -loglevel warning -ss $start -to $end -i $video -c copy -avoid_negative_ts make_zero -y "$outputFile"
+    & ffmpeg -hide_banner -loglevel warning -ss $start -to $end -i "$video" -c copy -avoid_negative_ts make_zero -y "$outputFile"
     if ($LASTEXITCODE -eq 0) {
         Write-Host "Successfully generated: $outputFile"
     } else {
@@ -115,9 +148,11 @@ function Extract-ZoomedThumbnail(
     $dimStr = ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$video"
     $srcW = 2560
     $srcH = 1440
-    if ($dimStr -match '^(\d+)x(\d+)') {
+    if ($LASTEXITCODE -eq 0 -and $dimStr -match '^(\d+)x(\d+)') {
         $srcW = [int]$Matches[1]
         $srcH = [int]$Matches[2]
+    } else {
+        Write-Warning "Could not probe resolution for $video; assuming ${srcW}x${srcH}."
     }
 
     $vf = ""
@@ -142,16 +177,32 @@ function Extract-ZoomedThumbnail(
         if ($x + $cropW -gt $srcW) { $x = $srcW - $cropW }
         if ($y + $cropH -gt $srcH) { $y = $srcH - $cropH }
 
-        # Avoid facecam overlay (typically left side x <= 390, y >= 890 at 1440p)
-        if ($srcW -eq 2560 -and $srcH -eq 1440) {
-            if ($x -lt 400 -and ($y + $cropH) -gt 880) {
-                $x = 400
-            }
-            # Avoid score panel (typically lower right x >= 2100, y >= 1000 at 1440p)
-            if (($x + $cropW) -gt 2100 -and ($y + $cropH) -gt 1000) {
-                $x = [Math]::Max(0, 2100 - $cropW)
+        # Resolution-scaled exclusion zones (calibrated from 1440p: facecam x<=400,y>=880; score x>=2100,y>=1000)
+        $camRight  = [int][Math]::Ceiling($srcW * (400.0 / 2560.0))
+        $camTop    = [int][Math]::Floor($srcH * (880.0 / 1440.0))
+        $scoreLeft = [int][Math]::Floor($srcW * (2100.0 / 2560.0))
+        $scoreTop  = [int][Math]::Floor($srcH * (1000.0 / 1440.0))
+
+        # Avoid overlapping facecam (bottom-left) and score panel (bottom-right) without letting one clamp undo the other
+        if ($x -lt $camRight -and ($y + $cropH) -gt $camTop) {
+            if (($camRight + $cropW) -le $scoreLeft -or ($y + $cropH) -le $scoreTop) {
+                $x = $camRight
+            } else {
+                $y = [Math]::Max(0, $camTop - $cropH)
             }
         }
+        if (($x + $cropW) -gt $scoreLeft -and ($y + $cropH) -gt $scoreTop) {
+            if (($scoreLeft - $cropW) -ge $camRight -or ($y + $cropH) -le $camTop) {
+                $x = [Math]::Max(0, $scoreLeft - $cropW)
+            } else {
+                $y = [Math]::Max(0, $scoreTop - $cropH)
+            }
+        }
+
+        if ($x -lt 0) { $x = 0 }
+        if ($y -lt 0) { $y = 0 }
+        if ($x + $cropW -gt $srcW) { $x = $srcW - $cropW }
+        if ($y + $cropH -gt $srcH) { $y = $srcH - $cropH }
 
         $vf = "crop=${cropW}:${cropH}:${x}:${y},scale=${srcW}:${srcH}:flags=lanczos,eq=saturation=1.20:contrast=1.08"
     }
@@ -188,6 +239,10 @@ switch ($Action.ToLower()) {
     "target-dir" {
         Get-AoETargetDir $VideoPath
     }
+    "next-game-num" {
+        $dir = if ($OutputDir) { $OutputDir } else { Get-AoETargetDir $VideoPath }
+        Get-NextGameNumber $dir
+    }
     "sample-frames" {
         Sample-Frames $VideoPath $OutputDir $IntervalSeconds
     }
@@ -210,16 +265,16 @@ switch ($Action.ToLower()) {
             Cut-Segment $config.videoPath $game.start $game.end $game.outputPath
             if ($game.thumbnailTimestamp) {
                 $thumbPath = if ($game.thumbnailPath) { $game.thumbnailPath } else { [System.IO.Path]::ChangeExtension($game.outputPath, ".png") }
-                $gameZoom = if ($game.zoom) { [double]$game.zoom } else { 1.6 }
-                $gameCrop = if ($game.crop) { $game.crop } else { "" }
-                $gameFx = if ($game.focusX) { [int]$game.focusX } else { -1 }
-                $gameFy = if ($game.focusY) { [int]$game.focusY } else { -1 }
+                $gameZoom = if ($null -ne $game.zoom) { [double]$game.zoom } else { 1.6 }
+                $gameCrop = if ($null -ne $game.crop) { $game.crop } else { "" }
+                $gameFx = if ($null -ne $game.focusX) { [int]$game.focusX } else { -1 }
+                $gameFy = if ($null -ne $game.focusY) { [int]$game.focusY } else { -1 }
                 Extract-ZoomedThumbnail -video $config.videoPath -timestamp $game.thumbnailTimestamp -outputFile $thumbPath -cropFilter $gameCrop -zoomFactor $gameZoom -fx $gameFx -fy $gameFy
             }
         }
     }
     default {
         Write-Host "AoE Match Cutter Script"
-        Write-Host "Actions: date-folder, target-dir, sample-frames, cut-game, batch-cut, thumbnail, mark-done"
+        Write-Host "Actions: date-folder, target-dir, next-game-num, sample-frames, cut-game, batch-cut, thumbnail, mark-done"
     }
 }

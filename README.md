@@ -35,7 +35,7 @@ Processing multi-hour gameplay recordings into standalone YouTube matches is usu
 ### 3. High-Contrast Custom Thumbnails
 - **Zoomed Main-Subject Framing**: Zooms in on the primary combat/tactical subject (~1.4x–2.0x) so units and battles are punchy and clearly visible on mobile feeds, while maintaining full tactical context so the scene makes sense.
 - **Zero Facecam & Score HUD Clutter**: Zooming into the playfield cleanly cuts out the facecam overlay, player score boxes, minimap, and HUD clutter, keeping thumbnails cinematic, clean, and spoiler-free.
-- **Bold Typography & Contrasting Colors**: Generates high-impact, mobile-optimized typography (heavy outlines, drop shadows, 2-tone colors like White + Vibrant Gold/Orange).
+- **Bold Typography & Contrasting Colors**: `scripts/render-thumbnail.py` (Pillow) renders high-impact, mobile-optimized typography (thick black outlines, drop shadows, 2-tone colors like White + Vibrant Gold/Orange) with zero FFmpeg escaping issues.
 - **Negative-Space Placement**: Automatically locates empty/open terrain space to avoid covering unit combat.
 - **Contextual Unit Memes**: Dynamic triumph/dominance edits (sunglasses, crowns, glowing auras) for carry units, or humorous expressions for flops.
 - **Persistent Hook Memory**: Maintains a persistent `previous_hooks.txt` index to guarantee hook uniqueness across the entire channel history.
@@ -45,8 +45,10 @@ Processing multi-hour gameplay recordings into standalone YouTube matches is usu
 - **Clean Baseline Age Transitions**: Accurately extracts `00:00 Dark Age`, `Feudal Age`, `Castle Age`, `Imperial Age`, and `GG & Post-Game Analysis`.
 - **Dynamic In-Game Story Markers**: Weaves in fluid markers for memorable in-game moments, blunders, and tactical clashes (e.g., `Vil Lost to Boar`, `Hole in the Wall!`, `Forward Castle Drop`, `Decisive Push`).
 
-### 5. Automated YouTube Publishing (`yutu`)
+### 5. Automated YouTube Publishing (`yutu`) & Priority Scheduling
 - **Dynamic Schedule Queue Inspection**: Directly queries YouTube Data API via `yutu` to inspect scheduled private videos and automatically attach new batches to the end of the queue with zero slot collisions.
+- **Facecam Priority & Queue Reordering**: `scripts/reorder-aoe-schedule.ps1` tracks uploads in `video_priority.json` (facecam priority `5`, no-facecam backlog `0`) and reorders pending slots so facecam videos claim prime-time slots first.
+- **Auto-Strip `yutu🐰` Tag**: `scripts/clean-yt-tags.py` removes the `yutu🐰` tag automatically injected by `yutu video insert` via YouTube Data API v3 without exposing secrets.
 - **Prime-Time Release Anchor**: Anchors regular uploads daily at **20:00 (8:00 PM local time)** with an 8-hour buffer and drought-prevention logic.
 - **Automated Playlist Assignment**: Automatically routes uploaded videos to their respective public channel playlists:
   - `AOE2 1v1s` (for 1v1 matches)

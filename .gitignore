@@ -22,6 +22,8 @@ client_secrets.json
 scratch/
 temp/
 thumbs/
+__pycache__/
+*.pyc
 
 # OS & Filesystem Metadata
 .DS_Store
