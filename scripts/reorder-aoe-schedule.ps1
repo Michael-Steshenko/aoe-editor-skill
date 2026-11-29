@@ -3,7 +3,7 @@
     AoE Video Priority & Rescheduling Tool
 .DESCRIPTION
     Manages AoE video priorities and YouTube publishing schedules using video_priority.json:
-    - Registers newly cut clips with priorities (Default 5 for facecam, 0 for backlog, 6-10 promoted)
+    - Registers newly cut clips with priorities (Default 5 for facecam, 1 for no-facecam, 0 for lowest backlog, 6-10 promoted)
     - Verifies live YouTube release statuses and automatically prunes released (public) videos
     - Reorders pending scheduled releases on YouTube so prioritized videos claim prime-time slots and backlog videos are bumped back
     - Updates YouTube video publishAt dates and strips re-injected yutu tags
@@ -16,10 +16,10 @@ param(
     [switch]$CleanOnly = $false, # Only prune released videos from video_priority.json without rescheduling
 
     [Parameter(Mandatory=$false)]
-    [string]$StartDate = "", # First schedule slot date (YYYY-MM-DD). If omitted, auto-detected.
+    [string]$StartDate = "", # First prime slot date in ET (YYYY-MM-DD). If omitted, auto-detected.
 
     [Parameter(Mandatory=$false)]
-    [string]$HourUtc = "18:00:00Z", # Release time in UTC (18:00Z = 20:00 UTC+2)
+    [string]$TimeZoneId = "Eastern Standard Time", # Windows TZ ID for America/New_York (ET)
 
     [Parameter(Mandatory=$false)]
     [string]$RegisterVideo = "", # Path to newly cut .mp4 to register into priority index
@@ -31,7 +31,7 @@ param(
     [bool]$HasFacecam = $true, # Whether the registered video has facecam
 
     [Parameter(Mandatory=$false)]
-    [int]$Priority = -1, # Explicit priority override (-1 = auto: 5 if facecam, 0 if no facecam)
+    [int]$Priority = -1, # Explicit priority override (-1 = auto: 5 if facecam, 1 if no facecam)
 
     [Parameter(Mandatory=$false)]
     [string]$PriorityFile = "$env:USERPROFILE\Videos\yt-uploader\video_priority.json"
@@ -83,7 +83,7 @@ if ($RegisterVideo) {
 
     $relParts = $relPath -split '[\\/]'
     $session = if ($relParts.Count -gt 1) { $relParts[0] } else { "" }
-    $prio = if ($Priority -ge 0) { $Priority } elseif ($HasFacecam) { 5 } else { 0 }
+    $prio = if ($Priority -ge 0) { $Priority } elseif ($HasFacecam) { 5 } else { 1 }
 
     $existing = @($items | Where-Object {
         ($_.Hash -and $_.Hash.ToUpper() -eq $hash) -or
@@ -230,50 +230,144 @@ if ($pendingItems.Count -eq 0) {
     return
 }
 
-# --- Dynamic StartDate Detection (respecting $HourUtc) ---
-$slotTime = [TimeSpan]::new(18, 0, 0)
-$parsedTime = [TimeSpan]::Zero
-if ([TimeSpan]::TryParse($HourUtc.TrimEnd('Z', 'z'), [ref]$parsedTime)) {
-    $slotTime = $parsedTime
+# --- Dynamic ET Slot Generation (Mon-Fri 15:00 ET, Sat-Sun 11:00 ET; missed-slot recovery >=8h & outside 02:00-06:00 ET) ---
+$etTz = [System.TimeZoneInfo]::FindSystemTimeZoneById($TimeZoneId)
+
+function Convert-EtToUtc([DateTime]$etUnspecified) {
+    $unspecified = [DateTime]::SpecifyKind($etUnspecified, [DateTimeKind]::Unspecified)
+    $utcDt = [System.TimeZoneInfo]::ConvertTimeToUtc($unspecified, $etTz)
+    return [DateTimeOffset]::new($utcDt, [TimeSpan]::Zero)
 }
 
-if (-not $StartDate) {
-    $todaySlotUtc = [DateTimeOffset]::new($nowUtc.Year, $nowUtc.Month, $nowUtc.Day, $slotTime.Hours, $slotTime.Minutes, $slotTime.Seconds, [TimeSpan]::Zero)
-    $hasRecentPublic = $false
-    try {
-        $chJson = & yutu channel list --for mine --parts contentDetails --output json | Out-String
-        $ch = @(ConvertFrom-JsonArray $chJson)
-        if ($ch.Count -gt 0) {
-            $uploadsId = $ch[0].contentDetails.relatedPlaylists.uploads
-            if ($uploadsId) {
-                $plJson = & yutu playlistItem list --playlistId $uploadsId --parts contentDetails --maxResults 10 --output json | Out-String
-                $recentIds = @((ConvertFrom-JsonArray $plJson) | ForEach-Object { $_.contentDetails.videoId } | Where-Object { $_ }) -join ","
-                if ($recentIds) {
-                    $recentJson = & yutu video list "--ids=$recentIds" --parts snippet,status --output json | Out-String
-                    $cutoff = $nowUtc.AddHours(-24)
-                    foreach ($rv in (ConvertFrom-JsonArray $recentJson)) {
-                        if ($rv.status.privacyStatus -eq "public" -and $rv.snippet.publishedAt) {
-                            $pubInstant = [DateTimeOffset]::Parse($rv.snippet.publishedAt, [System.Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
-                            if ($pubInstant -ge $cutoff) {
-                                $hasRecentPublic = $true
-                                Write-Host "Recent public upload detected ($($rv.id) at $($rv.snippet.publishedAt)); starting queue tomorrow." -ForegroundColor Gray
-                                break
-                            }
-                        }
+function Convert-UtcToEt([DateTimeOffset]$utcInstant) {
+    return [System.TimeZoneInfo]::ConvertTime($utcInstant, $etTz)
+}
+
+function Get-PrimeSlotEt([DateTime]$etDate) {
+    $d = $etDate.Date
+    if ($d.DayOfWeek -eq [DayOfWeek]::Saturday -or $d.DayOfWeek -eq [DayOfWeek]::Sunday) {
+        return $d.AddHours(11)
+    }
+    return $d.AddHours(15)
+}
+
+$recentPublicUtc = @()
+try {
+    $chJson = & yutu channel list --for mine --parts contentDetails --output json | Out-String
+    $ch = @(ConvertFrom-JsonArray $chJson)
+    if ($ch.Count -gt 0) {
+        $uploadsId = $ch[0].contentDetails.relatedPlaylists.uploads
+        if ($uploadsId) {
+            $plJson = & yutu playlistItem list --playlistId $uploadsId --parts contentDetails --maxResults 15 --output json | Out-String
+            $recentIds = @((ConvertFrom-JsonArray $plJson) | ForEach-Object { $_.contentDetails.videoId } | Where-Object { $_ }) -join ","
+            if ($recentIds) {
+                $recentJson = & yutu video list "--ids=$recentIds" --parts snippet,status --output json | Out-String
+                foreach ($rv in (ConvertFrom-JsonArray $recentJson)) {
+                    if ($rv.status.privacyStatus -eq "public" -and $rv.snippet.publishedAt) {
+                        $pubInstant = [DateTimeOffset]::Parse($rv.snippet.publishedAt, [System.Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
+                        $recentPublicUtc += $pubInstant
                     }
                 }
             }
         }
-    } catch {
-        Write-Warning "Could not inspect recent public uploads for 24h check: $_"
+    }
+} catch {
+    Write-Warning "Could not inspect recent public uploads: $_"
+}
+
+$nowEt = Convert-UtcToEt $nowUtc
+$todayEt = $nowEt.Date
+
+# Determine upcoming prime slots (prime slots never move)
+$primeStartEt = if ($StartDate) {
+    [DateTime]::ParseExact($StartDate, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture).Date
+} else {
+    $todayEt
+}
+
+$primeSlots = @()
+$scanDate = $primeStartEt
+$neededPrimes = $pendingItems.Count + 3
+while ($primeSlots.Count -lt $neededPrimes) {
+    $pEt = Get-PrimeSlotEt $scanDate
+    $pUtc = Convert-EtToUtc $pEt
+    $tooCloseToPublic = $false
+    foreach ($pubUtc in $recentPublicUtc) {
+        if ([Math]::Abs(($pUtc - $pubUtc).TotalHours) -lt 8.0) {
+            $tooCloseToPublic = $true
+            break
+        }
+    }
+    if ($pUtc -ge $nowUtc.AddMinutes(5) -and (-not $tooCloseToPublic)) {
+        $primeSlots += [PSCustomObject]@{
+            EtTime      = (Convert-UtcToEt $pUtc)
+            UtcInstant  = $pUtc
+            IsImmediate = $false
+            Kind        = "PRIME"
+        }
+    }
+    $scanDate = $scanDate.AddDays(1)
+}
+
+# Check if the most recent past prime slot passed without an upload (skip if -StartDate manually given)
+$candidateSlots = @() + $primeSlots
+if (-not $StartDate) {
+    $todayPrimeEt = Get-PrimeSlotEt $todayEt
+    $todayPrimeUtc = Convert-EtToUtc $todayPrimeEt
+    $latestPastPrimeEt = if ($todayPrimeUtc -le $nowUtc) { $todayPrimeEt } else { Get-PrimeSlotEt ($todayEt.AddDays(-1)) }
+    $latestPastPrimeUtc = Convert-EtToUtc $latestPastPrimeEt
+
+    $latestCovered = $false
+    foreach ($pubUtc in $recentPublicUtc) {
+        if ($pubUtc -ge $latestPastPrimeUtc -or [Math]::Abs(($pubUtc - $latestPastPrimeUtc).TotalHours) -lt 8.0) {
+            $latestCovered = $true
+            break
+        }
     }
 
-    if ($hasRecentPublic -or $nowUtc.AddMinutes(30) -ge $todaySlotUtc) {
-        $StartDate = $nowUtc.AddDays(1).ToString("yyyy-MM-dd")
-    } else {
-        $StartDate = $nowUtc.ToString("yyyy-MM-dd")
+    if (-not $latestCovered) {
+        # Find earliest recovery time >= nowEt outside 02:00-06:00 ET and >= 8h from all recent public & upcoming prime slots
+        $candEt = [DateTimeOffset]::new($nowEt.Year, $nowEt.Month, $nowEt.Day, $nowEt.Hour, $nowEt.Minute, 0, $nowEt.Offset)
+        if ($nowEt.Second -gt 0) { $candEt = $candEt.AddMinutes(1) }
+
+        $allBlockers = @($recentPublicUtc) + @($primeSlots | ForEach-Object { $_.UtcInstant })
+        for ($iter = 0; $iter -lt 200; $iter++) {
+            $tod = $candEt.TimeOfDay
+            if ($tod -ge [TimeSpan]::new(2, 0, 0) -and $tod -lt [TimeSpan]::new(6, 0, 0)) {
+                $candUtc = Convert-EtToUtc ([DateTime]::new($candEt.Year, $candEt.Month, $candEt.Day, 6, 0, 0))
+                $candEt = Convert-UtcToEt $candUtc
+                continue
+            }
+            $candUtc = Convert-EtToUtc $candEt
+            $conflict = $null
+            foreach ($bUtc in $allBlockers) {
+                if ([Math]::Abs(($candUtc - $bUtc).TotalHours) -lt 8.0) {
+                    if ($null -eq $conflict -or $bUtc -lt $conflict) {
+                        $conflict = $bUtc
+                    }
+                }
+            }
+            if ($null -ne $conflict) {
+                $candUtc = $conflict.AddHours(8)
+                $candEt = Convert-UtcToEt $candUtc
+                continue
+            }
+            break
+        }
+
+        $candUtc = Convert-EtToUtc $candEt
+        $isImm = ($candUtc -le $nowUtc.AddMinutes(2))
+        $candidateSlots += [PSCustomObject]@{
+            EtTime      = $candEt
+            UtcInstant  = $candUtc
+            IsImmediate = $isImm
+            Kind        = "CATCHUP"
+        }
+        Write-Host "Missed prime slot detected ($($latestPastPrimeEt.ToString('yyyy-MM-dd HH:mm')) ET); earliest recovery slot: $($candEt.ToString('yyyy-MM-dd HH:mm')) ET$(if($isImm){' [IMMEDIATE]'})." -ForegroundColor Yellow
     }
 }
+
+$orderedSlots = @($candidateSlots | Sort-Object { $_.UtcInstant })
 
 function Get-SortDate([string]$relPath, [string]$session = "") {
     $candidates = @()
@@ -295,25 +389,26 @@ function Get-GameNum([string]$relPath) {
 }
 
 # Sort items:
-# 1. Priority descending (10 down to 1, then 0 last)
+# 1. Priority descending (10 down to 0)
 # 2. Chronological date of session
 # 3. Game number
 $sortedPending = $pendingItems | Sort-Object -Property @{Expression = { $_.Item.Priority }; Descending = $true}, `
                                                        @{Expression = { Get-SortDate $_.Item.RelPath $_.Item.Session }; Descending = $false}, `
                                                        @{Expression = { Get-GameNum $_.Item.RelPath }; Descending = $false}
 
-# Compute new schedule dates starting from StartDate
-$currentDate = [DateTime]::ParseExact($StartDate, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture)
 $schedulePlan = @()
-
-foreach ($p in $sortedPending) {
+for ($idx = 0; $idx -lt $sortedPending.Count; $idx++) {
+    $p = $sortedPending[$idx]
     $item = $p.Item
-    $dateStr = $currentDate.ToString("yyyy-MM-dd")
-    $newPublishAt = "${dateStr}T${HourUtc}"
-    $newInstant = [DateTimeOffset]::Parse($newPublishAt, [System.Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
+    $slot = $orderedSlots[$idx]
+    $newInstant = $slot.UtcInstant
+    $newPublishAt = if ($slot.IsImmediate) { "IMMEDIATE (public)" } else { $newInstant.ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture) }
+    $slotEtLabel = $slot.EtTime.ToString("yyyy-MM-dd HH:mm ddd 'ET'", [System.Globalization.CultureInfo]::InvariantCulture)
 
     $status = "UNCHANGED"
-    if (-not $p.CurrentPublishAt) {
+    if ($slot.IsImmediate) {
+        $status = "PUBLISH_NOW"
+    } elseif (-not $p.CurrentPublishAt) {
         $status = "NEW"
     } else {
         $curInstant = [DateTimeOffset]::Parse($p.CurrentPublishAt, [System.Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
@@ -332,19 +427,21 @@ foreach ($p in $sortedPending) {
 
     $schedulePlan += [PSCustomObject]@{
         Priority = $item.Priority
-        Facecam = if ($item.Priority -gt 0) { "YES" } else { "NO" }
+        Facecam = if ($null -ne $item.Facecam) { if ($item.Facecam) { "YES" } else { "NO" } } elseif ($item.Priority -ge 5) { "YES" } else { "NO" }
+        Slot = $slot.Kind
+        ScheduleET = $slotEtLabel
         CurrentPublishAt = $p.CurrentPublishAt
         NewPublishAt = $newPublishAt
+        IsImmediate = $slot.IsImmediate
         Status = $status
         YTId = $item.YTId
         FileName = $item.FileName
         Session = $sessionLabel
     }
-    $currentDate = $currentDate.AddDays(1)
 }
 
-Write-Host "`n=== Proposed Video Publishing Schedule ===" -ForegroundColor Cyan
-$schedulePlan | Format-Table -Property Priority, Facecam, NewPublishAt, Status, YTId, Session, FileName -AutoSize
+Write-Host "`n=== Proposed Video Publishing Schedule (America/New_York ET) ===" -ForegroundColor Cyan
+$schedulePlan | Format-Table -Property Priority, Facecam, Slot, ScheduleET, NewPublishAt, Status, YTId, Session, FileName -AutoSize
 
 $moves = @($schedulePlan | Where-Object { $_.Status -ne "UNCHANGED" -and $_.YTId })
 $color = if ($moves.Count -gt 0) { "Yellow" } else { "Green" }
@@ -370,14 +467,31 @@ if (-not ([System.Management.Automation.PSTypeName]'SystemSleep.PowerHelper').Ty
 
 try {
     $movedIds = @()
+    $publishedNowIds = @()
     foreach ($entry in $moves) {
-        Write-Host "Updating $($entry.YTId) ($($entry.FileName)) -> $($entry.NewPublishAt) [was $($entry.CurrentPublishAt)]"
-        & yutu video update --id $entry.YTId --privacy private --publishAt $entry.NewPublishAt --yes
-        if ($LASTEXITCODE -eq 0) {
-            $movedIds += $entry.YTId
+        if ($entry.IsImmediate) {
+            Write-Host "Publishing immediately ($($entry.YTId) $($entry.FileName)) -> PUBLIC [was $($entry.CurrentPublishAt)]"
+            & yutu video update --id $entry.YTId --privacy public --yes
+            if ($LASTEXITCODE -eq 0) {
+                $movedIds += $entry.YTId
+                $publishedNowIds += $entry.YTId
+            } else {
+                Write-Warning "yutu video update failed for $($entry.YTId) (exit code $LASTEXITCODE)"
+            }
         } else {
-            Write-Warning "yutu video update failed for $($entry.YTId) (exit code $LASTEXITCODE)"
+            Write-Host "Updating $($entry.YTId) ($($entry.FileName)) -> $($entry.ScheduleET) ($($entry.NewPublishAt)) [was $($entry.CurrentPublishAt)]"
+            & yutu video update --id $entry.YTId --privacy private --publishAt $entry.NewPublishAt --yes
+            if ($LASTEXITCODE -eq 0) {
+                $movedIds += $entry.YTId
+            } else {
+                Write-Warning "yutu video update failed for $($entry.YTId) (exit code $LASTEXITCODE)"
+            }
         }
+    }
+
+    if ($publishedNowIds.Count -gt 0) {
+        $items = @($items | Where-Object { -not $_.YTId -or ($publishedNowIds -notcontains $_.YTId) })
+        ConvertTo-Json -InputObject @($items) -Depth 4 | Set-Content -Path $PriorityFile -Encoding UTF8
     }
 
     if ($movedIds.Count -gt 0) {

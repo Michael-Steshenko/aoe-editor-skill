@@ -181,29 +181,32 @@ Load IDs dynamically from `$env:USERPROFILE\Videos\yt-uploader\config.json` (`ch
 $ytCfg = Get-Content -Raw "$env:USERPROFILE\Videos\yt-uploader\config.json" | ConvertFrom-Json
 ```
 
-### Live Queue Inspection & Prime-Time Anchor (`18:00 UTC`)
-Before computing `publishAt`, inspect scheduled private videos (and recent public uploads):
+### Live Queue Inspection & Prime-Time Schedule (`America/New_York` / ET)
+Before computing `publishAt`, inspect scheduled private videos and recent public uploads (batching `yutu video list` in chunks of 50 IDs):
 ```powershell
 $search = & yutu search list --for mine --types video --order date --maxResults 0 --output json | Out-String | ConvertFrom-Json
 $aoeVideos = @($search | Where-Object { $_.snippet.title -match "AOE|vs|Definitive Edition" })
-$ids = ($aoeVideos | ForEach-Object { $_.id.videoId }) -join ","
-$scheduled = @()
-if ($ids) {
-    $details = & yutu video list --ids $ids --parts snippet,status --output json | Out-String | ConvertFrom-Json
-    $scheduled = @($details | Where-Object { $_.status.privacyStatus -eq "private" -and $_.status.publishAt } | Sort-Object { [DateTime]$_.status.publishAt } -Descending)
+$allIds = @($aoeVideos | ForEach-Object { $_.id.videoId } | Where-Object { $_ })
+$details = @()
+for ($i = 0; $i -lt $allIds.Count; $i += 50) {
+    $batch = $allIds[$i..([Math]::Min($i + 49, $allIds.Count - 1))] -join ","
+    $details += @(& yutu video list "--ids=$batch" --parts snippet,status --output json | Out-String | ConvertFrom-Json)
 }
+$scheduled = @($details | Where-Object { $_.status.privacyStatus -eq "private" -and $_.status.publishAt } | Sort-Object { [DateTime]$_.status.publishAt } -Descending)
 ```
-* **Target slot:** `18:00:00Z` (`18:00 UTC` / `20:00 UTC+2`) daily.
-* **If scheduled videos exist:** Start new batch at `LastScheduledDate + 1 day` at `18:00 UTC`, `+1 day` per video.
-* **If queue is empty:**
-  * **No video published in last 24h:**
-    * *Window A (`>= 8h` until `18:00 UTC`, i.e. `18:00–10:00 UTC`):* Upload Game 1 immediately as `--privacy public` (omit `--publishAt`, skip `-RegisterVideo`); schedule Game 2 for `18:00 UTC` today.
-    * *Window B (`< 8h` until `18:00 UTC`, i.e. `10:01–17:59 UTC`):* Schedule Game 1 for `18:00 UTC` today; Game 2 for `18:00 UTC` tomorrow.
-  * **Video already published in last 24h:** Schedule Game 1 for tomorrow at `18:00 UTC`, then `+1 day` each (`"privacyStatus": "private"`, ISO-8601 `publishAt`).
+All scheduling times use **`America/New_York` (ET)** (converted to UTC ISO-8601 `publishAt` for YouTube):
+* **Daily prime slots (never move):**
+  * **Mon–Fri:** `15:00 ET`
+  * **Sat–Sun:** `11:00 ET`
+* **Missed prime slot recovery:** If the latest past prime slot passed without an upload (`no public upload at/after that slot or within 8h of it`), publish the missed video at the earliest time that:
+  1. is **not between `02:00` and `06:00 ET`**, and
+  2. is **at least `8 hours` from every other upload**, including upcoming prime slots.
+  *(If that earliest valid recovery time is right now, upload immediately as `--privacy public` without `--publishAt` and skip `-RegisterVideo`; otherwise schedule it as `--privacy private --publishAt` alongside the prime slots.)*
+* **Remaining / upcoming uploads:** Claim the fixed daily prime slots (`15:00 ET` Mon–Fri, `11:00 ET` Sat–Sun) sequentially without moving existing prime anchors.
 
 ### Priority Indexing & Automatic Reordering (`video_priority.json`)
-Every `/aoe-editor` run must index scheduled uploads in `$env:USERPROFILE\Videos\yt-uploader\video_priority.json` and reorder unreleased slots so facecam videos publish first (`reorder-aoe-schedule.ps1` automatically checks the last 24h of public uploads before choosing today vs tomorrow as `StartDate`):
-* **Priority scale (0–10):** `6–10` promoted, `5` facecam default, `1–4` demoted active, `0` no-facecam backlog (always pushed behind priority >= 1).
+Every `/aoe-editor` run must index scheduled uploads in `$env:USERPROFILE\Videos\yt-uploader\video_priority.json` and reorder unreleased slots by priority (`reorder-aoe-schedule.ps1` automatically checks `America/New_York` ET prime slots, missed-slot recovery, and recent public uploads):
+* **Priority scale (0–10):** `6–10` promoted, `5` facecam default, `2–4` demoted active, `1` no-facecam default, `0` lowest backlog (always pushed behind priority >= 1).
 * **Deterministic sort:** `Priority` desc (`10..1`, then `0`) → session recording date asc (`29Oct26` < `30Oct26` < `04Nov26`) → `Game <N>` asc.
 * **Commands (invoke using `<SkillDir>\scripts\reorder-aoe-schedule.ps1`):**
   ```powershell
